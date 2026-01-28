@@ -1,0 +1,211 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <Servo.h>
+
+// ========= WIFI =========
+const char* ssid = "NTTU-NHT";
+const char* password = "";
+
+// ========= THINGSPEAK =========
+const char* serverTS = "api.thingspeak.com";
+String apiKey = "C2W3OCKKW9L3YXN5";
+
+// ========= WEB =========
+ESP8266WebServer server(80);
+
+// ========= LCD =========
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ========= DHT =========
+#define DHTPIN D6
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+
+// ========= SERVO + BUZZER =========
+#define SERVO_PIN D5
+#define BUZZER_PIN D7
+
+Servo myServo;
+WiFiClient client;
+
+// ========= NGƯỠNG =========
+#define TEMP_HIGH  30.0
+#define TEMP_LOW   20.0
+
+// ========= BIẾN =========
+bool autoMode = true;      // true = AUTO, false = MANUAL
+bool servoOn = false;      // dùng cho MANUAL
+bool alarmState = false;   // trạng thái cảnh báo
+
+int servoPos = 0;
+int servoDir = 1;
+
+unsigned long lastThingSpeak = 0;
+const unsigned long thingSpeakInterval = 20000;
+
+// ========= HÀM WEB =========
+void handleRoot() {
+  String html = "<html><head><meta charset='utf-8'></head><body>";
+  html += "<h2>ESP8266 CONTROL</h2>";
+  html += "<p>Mode: " + String(autoMode ? "AUTO" : "MANUAL") + "</p>";
+  html += "<p><a href='/mode'><button>DOI CHE DO</button></a></p>";
+  html += "<p><a href='/on'><button>SERVO ON</button></a></p>";
+  html += "<p><a href='/off'><button>SERVO OFF</button></a></p>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+void handleMode() {
+  autoMode = !autoMode;
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleOn() {
+  servoOn = true;
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleOff() {
+  servoOn = false;
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+// ========= SETUP =========
+void setup() {
+  Serial.begin(9600);
+
+  myServo.attach(SERVO_PIN);
+  myServo.write(0);
+
+  // LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.print("ESP8266 System");
+  delay(1000);
+
+  // DHT
+  dht.begin();
+
+  // WIFI
+  WiFi.begin(ssid, password);
+  lcd.clear();
+  lcd.print("Connecting WiFi");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    lcd.print(".");
+  }
+
+  lcd.clear();
+  lcd.print("WiFi OK!");
+  delay(1000);
+
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+
+  // WEB
+  server.on("/", handleRoot);
+  server.on("/mode", handleMode);
+  server.on("/on", handleOn);
+  server.on("/off", handleOff);
+  server.begin();
+}
+
+// ========= LOOP =========
+void loop() {
+  server.handleClient();
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+
+  if (isnan(h) || isnan(t)) return;
+
+  bool tooHot = (t >= TEMP_HIGH);
+  bool tooCold = (t <= TEMP_LOW);
+
+  alarmState = false;
+
+  // ====== AUTO MODE ======
+  if (autoMode) {
+    if (tooHot) {
+      alarmState = true;
+      tone(BUZZER_PIN, 2000);
+    }
+    else if (tooCold) {
+      alarmState = true;
+      noTone(BUZZER_PIN);
+      tone(BUZZER_PIN, 1000);
+    }
+    else {
+      noTone(BUZZER_PIN);
+    }
+  }
+  // ====== MANUAL MODE ======
+  else {
+    noTone(BUZZER_PIN);
+  }
+
+  // ====== SERVO ======
+  bool servoRun = false;
+
+  if (autoMode && tooHot) servoRun = true;
+  if (!autoMode && servoOn) servoRun = true;
+
+  static unsigned long lastServoMove = 0;
+  if (servoRun) {
+    if (millis() - lastServoMove > 20) {
+      lastServoMove = millis();
+      servoPos += servoDir * 3;
+      if (servoPos >= 180) { servoPos = 180; servoDir = -1; }
+      if (servoPos <= 0)   { servoPos = 0;   servoDir = 1;  }
+      myServo.write(servoPos);
+    }
+  } else {
+    myServo.write(0);
+  }
+
+  // ====== LCD ======
+  lcd.setCursor(0, 0);
+  lcd.print("T:");
+  lcd.print(t, 1);
+  lcd.print((char)223);
+  lcd.print("C ");
+
+  if (autoMode) lcd.print("AUTO ");
+  else lcd.print("MAN  ");
+
+  lcd.setCursor(0, 1);
+  if (alarmState) lcd.print("CANH BAO !!! ");
+  else lcd.print("BINH THUONG ");
+
+  // ====== THINGSPEAK ======
+  if (millis() - lastThingSpeak > thingSpeakInterval) {
+    lastThingSpeak = millis();
+
+    if (client.connect(serverTS, 80)) {
+      String postStr = apiKey;
+      postStr += "&field1=" + String(t);
+      postStr += "&field2=" + String(h);
+      postStr += "&field3=" + String(alarmState ? 1 : 0);
+      postStr += "\r\n\r\n";
+
+      client.print("POST /update HTTP/1.1\n");
+      client.print("Host: api.thingspeak.com\n");
+      client.print("Connection: close\n");
+      client.print("X-THINGSPEAKAPIKEY: " + apiKey + "\n");
+      client.print("Content-Type: application/x-www-form-urlencoded\n");
+      client.print("Content-Length: ");
+      client.print(postStr.length());
+      client.print("\n\n");
+      client.print(postStr);
+    }
+    client.stop();
+  }
+}
